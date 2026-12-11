@@ -153,12 +153,31 @@ async def handle_list_tools() -> list[types.Tool]:
         ),
         types.Tool(
             name="create_ticket",
-            description="Create a new Zendesk ticket",
+            description=(
+                "Create a new Zendesk ticket. Can set the brand and group, set the "
+                "requester by email (Zendesk matches an existing user or creates one), "
+                "and make the first comment an internal note with comment_public=false."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "subject": {"type": "string", "description": "Ticket subject"},
-                    "description": {"type": "string", "description": "Ticket description"},
+                    "description": {"type": "string", "description": "First comment on the ticket"},
+                    "comment_public": {
+                        "type": "boolean",
+                        "description": "false makes the first comment an internal note the requester never sees",
+                        "default": True
+                    },
+                    "brand_id": {"type": "integer", "description": "Brand the ticket belongs to"},
+                    "group_id": {"type": "integer", "description": "Group the ticket is assigned to"},
+                    "requester_email": {
+                        "type": "string",
+                        "description": "Requester's email. Matches an existing user or creates one. Do not combine with requester_id."
+                    },
+                    "requester_name": {
+                        "type": "string",
+                        "description": "Requester's name, used only if Zendesk creates a new user. Needs requester_email."
+                    },
                     "requester_id": {"type": "integer"},
                     "assignee_id": {"type": "integer"},
                     "priority": {"type": "string", "description": "low, normal, high, urgent"},
@@ -263,11 +282,24 @@ async def handle_list_tools() -> list[types.Tool]:
                     "type": {"type": "string"},
                     "assignee_id": {"type": "integer"},
                     "requester_id": {"type": "integer"},
+                    "brand_id": {"type": "integer"},
+                    "group_id": {"type": "integer"},
                     "tags": {"type": "array", "items": {"type": "string"}},
                     "custom_fields": {"type": "array", "items": {"type": "object"}},
                     "due_at": {"type": "string", "description": "ISO8601 datetime"}
                 },
                 "required": ["ticket_id"]
+            }
+        ),
+        types.Tool(
+            name="find_user_by_email",
+            description="Look up a Zendesk user by exact email address. Returns id, name, email and role, or an empty list.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "email": {"type": "string", "description": "Email address to look up"}
+                },
+                "required": ["email"]
             }
         )
     ]
@@ -301,6 +333,11 @@ async def handle_call_tool(
                 type=arguments.get("type"),
                 tags=arguments.get("tags"),
                 custom_fields=arguments.get("custom_fields"),
+                brand_id=arguments.get("brand_id"),
+                group_id=arguments.get("group_id"),
+                requester_email=arguments.get("requester_email"),
+                requester_name=arguments.get("requester_name"),
+                comment_public=arguments.get("comment_public", True),
             )
             return [types.TextContent(
                 type="text",
@@ -375,6 +412,15 @@ async def handle_call_tool(
             return [types.TextContent(
                 type="text",
                 text=json.dumps({"message": "Ticket updated successfully", "ticket": updated}, indent=2)
+            )]
+
+        elif name == "find_user_by_email":
+            if not arguments or not arguments.get("email"):
+                raise ValueError("email is required")
+            users = get_zendesk_client().find_user_by_email(arguments["email"])
+            return [types.TextContent(
+                type="text",
+                text=json.dumps({"users": users}, indent=2)
             )]
 
         else:

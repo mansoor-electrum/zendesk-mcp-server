@@ -9,7 +9,6 @@ from markdown_it import MarkdownIt
 from requests.adapters import HTTPAdapter
 from zenpy import Zenpy
 from zenpy.lib.api_objects import Comment
-from zenpy.lib.api_objects import Ticket as ZenpyTicket
 
 from zendesk_mcp_server.auth import ApiTokenAuthProvider, AuthProvider
 
@@ -355,57 +354,118 @@ class ZendeskClient:
         type: str | None = None,
         tags: List[str] | None = None,
         custom_fields: List[Dict[str, Any]] | None = None,
+        brand_id: int | None = None,
+        group_id: int | None = None,
+        requester_email: str | None = None,
+        requester_name: str | None = None,
+        comment_public: bool = True,
     ) -> Dict[str, Any]:
         """
-        Create a new Zendesk ticket using Zenpy and return essential fields.
+        Create a new Zendesk ticket and return essential fields.
 
         Args:
             subject: Ticket subject
-            description: Ticket description (plain text). Will also be used as initial comment.
+            description: First comment on the ticket (plain text).
             requester_id: Optional requester user ID
             assignee_id: Optional assignee user ID
             priority: Optional priority (low, normal, high, urgent)
             type: Optional ticket type (problem, incident, question, task)
             tags: Optional list of tags
             custom_fields: Optional list of dicts: {id: int, value: Any}
+            brand_id: Optional brand the ticket belongs to
+            group_id: Optional group the ticket is assigned to
+            requester_email: Optional requester email. Zendesk matches an
+                existing user with this email or creates one. Cannot be
+                combined with requester_id.
+            requester_name: Optional name used if Zendesk creates the user
+            comment_public: False makes the first comment an internal note
+                that the requester never sees. Defaults to True (public).
         """
+        if requester_id is not None and requester_email:
+            raise ValueError("Pass requester_id or requester_email, not both")
+        if requester_name and not requester_email:
+            raise ValueError("requester_name needs requester_email")
+
+        ticket: Dict[str, Any] = {
+            'subject': subject,
+            'comment': {'body': description, 'public': bool(comment_public)},
+        }
+        optional = {
+            'requester_id': requester_id,
+            'assignee_id': assignee_id,
+            'priority': priority,
+            'type': type,
+            'tags': tags,
+            'custom_fields': custom_fields,
+            'brand_id': brand_id,
+            'group_id': group_id,
+        }
+        ticket.update({k: v for k, v in optional.items() if v is not None})
+        if requester_email:
+            requester: Dict[str, Any] = {'email': requester_email}
+            if requester_name:
+                requester['name'] = requester_name
+            ticket['requester'] = requester
+
         try:
-            ticket = ZenpyTicket(
-                subject=subject,
-                description=description,
-                requester_id=requester_id,
-                assignee_id=assignee_id,
-                priority=priority,
-                type=type,
-                tags=tags,
-                custom_fields=custom_fields,
+            response = self.session.post(
+                f"{self.base_url}/tickets.json",
+                json={'ticket': ticket},
+                timeout=30,
             )
-            created_audit = self.client.tickets.create(ticket)
-            # Fetch created ticket id from audit
-            created_ticket_id = getattr(getattr(created_audit, 'ticket', None), 'id', None)
-            if created_ticket_id is None:
-                # Fallback: try to read id from audit events
-                created_ticket_id = getattr(created_audit, 'id', None)
-
-            # Fetch full ticket to return consistent data
-            created = self.client.tickets(id=created_ticket_id) if created_ticket_id else None
-
+            if not response.ok:
+                raise Exception(f"HTTP {response.status_code} - {response.text[:500]}")
+            created = response.json().get('ticket', {}) or {}
             return {
-                'id': getattr(created, 'id', created_ticket_id),
-                'subject': getattr(created, 'subject', subject),
-                'description': getattr(created, 'description', description),
-                'status': getattr(created, 'status', 'new'),
-                'priority': getattr(created, 'priority', priority),
-                'type': getattr(created, 'type', type),
-                'created_at': str(getattr(created, 'created_at', '')),
-                'updated_at': str(getattr(created, 'updated_at', '')),
-                'requester_id': getattr(created, 'requester_id', requester_id),
-                'assignee_id': getattr(created, 'assignee_id', assignee_id),
-                'organization_id': getattr(created, 'organization_id', None),
-                'tags': list(getattr(created, 'tags', tags or []) or []),
+                'id': created.get('id'),
+                'subject': created.get('subject', subject),
+                'description': created.get('description', description),
+                'status': created.get('status', 'new'),
+                'priority': created.get('priority', priority),
+                'type': created.get('type', type),
+                'created_at': str(created.get('created_at', '')),
+                'updated_at': str(created.get('updated_at', '')),
+                'requester_id': created.get('requester_id', requester_id),
+                'assignee_id': created.get('assignee_id', assignee_id),
+                'organization_id': created.get('organization_id'),
+                'brand_id': created.get('brand_id', brand_id),
+                'group_id': created.get('group_id', group_id),
+                'tags': list(created.get('tags', tags or []) or []),
             }
         except Exception as e:
             raise Exception(f"Failed to create ticket: {str(e)}")
+
+    def find_user_by_email(self, email: str) -> List[Dict[str, Any]]:
+        """
+        Look up Zendesk users by exact email address.
+
+        Returns a list (usually 0 or 1 entries) with id, name, email and role.
+        """
+        if not email or not email.strip():
+            raise ValueError("email is required")
+        try:
+            response = self.session.get(
+                f"{self.base_url}/users/search.json",
+                params={'query': f"email:{email.strip()}"},
+                timeout=30,
+            )
+            if not response.ok:
+                raise Exception(f"HTTP {response.status_code} - {response.text[:500]}")
+            users = response.json().get('users', []) or []
+            return [
+                {
+                    'id': u.get('id'),
+                    'name': u.get('name'),
+                    'email': u.get('email'),
+                    'role': u.get('role'),
+                    'organization_id': u.get('organization_id'),
+                }
+                for u in users
+            ]
+        except ValueError:
+            raise
+        except Exception as e:
+            raise Exception(f"Failed to find user {email}: {str(e)}")
 
     def update_ticket(self, ticket_id: int, **fields: Any) -> Dict[str, Any]:
         """
@@ -441,6 +501,8 @@ class ZendeskClient:
                 'requester_id': refreshed.requester_id,
                 'assignee_id': refreshed.assignee_id,
                 'organization_id': refreshed.organization_id,
+                'brand_id': getattr(refreshed, 'brand_id', None),
+                'group_id': getattr(refreshed, 'group_id', None),
                 'tags': list(getattr(refreshed, 'tags', []) or []),
             }
         except Exception as e:
